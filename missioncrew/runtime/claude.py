@@ -1365,7 +1365,8 @@ class ClaudeRuntimeProvider(RuntimeProvider):
     def account_usage(self, backend: Backend,
                       timeout: int = 15) -> RuntimeUsageSnapshot:
         snapshot = probe_claude_usage(backend, self._command(backend), timeout)
-        if snapshot.windows:
+        # 未登录时沿用旧采样会掩盖登录提示，还可能触发错误的角色停用。
+        if snapshot.windows or snapshot.status == "auth_required":
             return snapshot
         # token 认证(CLAUDE_CODE_OAUTH_TOKEN)下 /usage 只报本次会话花费、不含账户
         # 限额;退回角色运行时从 stream-json 记下的最近一次 rate_limit_event。

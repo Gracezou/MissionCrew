@@ -383,6 +383,25 @@ def test_claude_rate_limit_sample_survives_provider_restart(tmp_path):
     assert snapshot.fetched_at == sampled.fetched_at
 
 
+def test_claude_cached_limits_do_not_hide_sign_in_after_restart():
+    backend = Backend(id="claude", name="Claude", adapter="claude_code")
+    first = ClaudeRuntimeProvider(_Fallback(), _fake_command("claude_code"))
+    try:
+        first._record_rate_limit(backend.id, {"unifiedWindows": {
+            "seven_day": {"utilization": 1, "resetsAt": time.time() + 3600}}})
+    finally:
+        first.shutdown()
+
+    command = [sys.executable, "-c", """print('{"result": "Please sign in"}')"""]
+    restarted = ClaudeRuntimeProvider(_Fallback(), command)
+    try:
+        snapshot = restarted.account_usage(backend)
+        assert snapshot.status == "auth_required"
+        assert not snapshot.windows
+    finally:
+        restarted.shutdown()
+
+
 def test_claude_rate_limit_cache_only_records_usable_windows():
     from missioncrew.core.config import claude_rate_limits_path
 

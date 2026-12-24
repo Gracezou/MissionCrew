@@ -6,12 +6,12 @@ from pathlib import PurePosixPath
 from typing import Optional
 from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request
 
 from ..collab.documents import (document_resource_url, library_for,
                                 safe_relative_path)
 from ..collab.recycle_bin import recycle_document
-from .context import ApiContext
+from .context import ApiContext, etag_bytes_response
 from .diffutil import (_NonTextDocumentError, _decode_pure_text,
                        build_diff_ops, build_text_diff)
 from .schemas import DocumentCompare, DocumentRestore, DocumentWrite
@@ -105,7 +105,7 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
                 "revision": revision}
 
     @app.get("/api/projects/{project_id}/documents/download/{file_path:path}")
-    def download_document(project_id: str, file_path: str,
+    def download_document(project_id: str, file_path: str, request: Request,
                           revision: Optional[str] = None,
                           inline: bool = False):
         """下载文本或二进制文档；可指定历史 revision；inline 时浏览器内联预览。"""
@@ -127,7 +127,7 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         if inline and media_type in _SANDBOXED_INLINE_TYPES:
             headers["Content-Security-Policy"] = (
                 "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox")
-        return Response(content=content, media_type=media_type, headers=headers)
+        return etag_bytes_response(request, content, media_type, headers)
 
     @app.get("/api/projects/{project_id}/documents/file/{file_path:path}")
     def read_document(project_id: str, file_path: str, revision: Optional[str] = None):

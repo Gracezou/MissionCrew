@@ -54,6 +54,8 @@ For example:
 
 ### Channels
 
+The chat composer keeps a separate draft for each channel in each browser tab. Reloading the same tab restores text, role mentions, and uploaded attachments. If the browser detects a possible secret in the text, it keeps the draft in memory only and discards it on reload. Uploads continue when you switch channels and attach to the original draft. Opening a link to a channel outside the current filter temporarily shows all channels without changing the saved filter.
+
 The source of truth for channels and messages is the platform database. A channel stores its purpose, working directory, and archive state; its latest activity time is computed live by the platform from the message table. A channel URL opens the project chat page and selects the corresponding channel. The name, purpose and working directory can be changed with "编辑频道" (Edit channel) in the "•••" menu of the channel's sidebar entry, or by the orchestrator with `channel.update`; a new working directory takes effect from that channel's next run. Archived and page-conversation channels cannot be changed.
 
 A channel name can use `/` for grouping: `backend/api` appears in the sidebar as `api` under a collapsible `backend` group. Only the first `/` splits, giving a single level, and the expanded/collapsed state is kept in the browser; page-conversation channels are not grouped. Grouping only affects the sidebar, and a channel id still contains only letters, digits, underscores and hyphens: when a channel is created from the web UI or the CLI, a `/` in the name becomes a hyphen (`backend/api` gets the id `backend-api`); the orchestrator supplies its own id to `channel.create`, and renaming a channel never changes its id.
@@ -176,6 +178,8 @@ Main API:
 The request body contains `source_project_id`, `resource_type` (`guideline` / `skill` / `automation`), `item_ids` and an optional `conflict_strategy` (`skip` / `overwrite`). This is an ordinary Web API; this version adds no corresponding Agent Tool action.
 
 ### Project documents
+
+Downloads and previews of documents and channel attachments include a content `ETag`. A browser can revalidate its cached copy with `If-None-Match`. If the content is unchanged, the service returns `304` and the browser reuses the cached copy. When the file changes, the same URL returns the new content.
 
 The source of truth for documents is the project document worktree, and a separate bare Git repository keeps the revision history. Chat roles publish files through the `document.publish` Agent Tool action and move or rename files through `document.rename`; end-of-run snapshots taken after direct edits exist only for compatibility with old sessions. Humans can also select several files at once to upload on the Web documents page: when no document is selected, they are saved to the document library root; when a document is selected, they are saved to that document's directory; a file with the same name is overwritten only after confirmation, and each file creates its own revision. The limit per file is 50 MB.
 

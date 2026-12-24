@@ -165,22 +165,22 @@ async function applyRoute() {
     }
 
     if (!cancelled && r.tab === "chat") {
-      const findChannel = () => projChannels().find(item =>
-        item.id === r.chan || item.id === `${r.project}:${r.chan}`)
-        || (!r.chan ? projChannels()[0] : null);
-      let channel = findChannel();
+      const target = item => item.id === r.chan || item.id === `${r.project}:${r.chan}`;
+      let channel = r.chan ? projChannels().find(target) : projChannels()[0];
       if (!channel && r.chan && channelFilter !== "all") {
-        // 直链归档频道:当前筛选的列表里取不到,切到全部并重拉后再试
-        channelFilter = "all";
-        localStorage.setItem("mc.channelFilter", channelFilter);
-        await refreshChannels();
-        channel = findChannel();
+        // 独立查找，目标已删除、请求失败或用户已切走时不改当前列表和筛选。
+        const filter = channelFilter, previousChannel = currentChan, url = location.href;
+        const data = await fetchChannels(r.project, "all");
+        if (r.project !== currentProject || filter !== channelFilter
+            || previousChannel !== currentChan || url !== location.href) return;
+        channel = data?.channels.find(target);
+        if (channel) {
+          holdChannelFilterFor(channel);
+          overview.channels = data.channels.filter(item => channelInFilter(item, channelFilter));
+          channelCounts = data.counts;
+        }
       }
       if (channel && channel.id !== currentChan) selectChannel(channel.id, false);
-      if (channel?.archived && channelFilter === "active") {
-        channelFilter = "all";
-        localStorage.setItem("mc.channelFilter", channelFilter);
-      }
     }
 
     const documentChanged = r.tab === "docs" && r.doc !== docSelected;
@@ -306,11 +306,15 @@ async function setProject(id, updateRoute = true) {
     if (select && currentProject) select.value = currentProject;
     return false;
   }
-  currentProject = id;
-  localStorage.setItem("mc.project", id);
-  await loadProjectScope();   // 角色/频道/面板等项目内数据换成新项目的
+  saveCurrentChannelDraft();
   currentChan = null; lastMsgId = 0; lastMsgDate = "";
   firstMsgId = 0; chanHasEarlier = false;
+  resetChatComposerUi();
+  currentProject = id;
+  localStorage.setItem("mc.project", id);
+  releaseChannelFilterHold(null, { refresh: false });   // 新项目的频道按所选筛选拉取
+  await loadProjectScope();   // 角色/频道/面板等项目内数据换成新项目的
+  if (currentProject !== id) return false;
   currentCustomBoard = null; customBoardEditing = false; boardEditMode = false;
   selectedGuidelineName = undefined;
   guidelineViewer.reset();
@@ -431,14 +435,17 @@ async function loadProjectScope() {
   overview.automations = scope.automations;
 }
 
+async function fetchChannels(project, filter) {
+  const r = await fetch(`/api/projects/${encodeURIComponent(project)}` +
+    `/channels?scope=${encodeURIComponent(filter)}`);
+  return r.ok ? r.json() : null;
+}
+
 async function refreshChannels() {
   if (!currentProject) return;
   const project = currentProject, filter = channelFilter;
-  const r = await fetch(`/api/projects/${encodeURIComponent(project)}` +
-    `/channels?scope=${encodeURIComponent(filter)}`);
-  if (!r.ok) return;
-  const data = await r.json();
-  if (project !== currentProject || filter !== channelFilter) return;
+  const data = await fetchChannels(project, filter);
+  if (!data || project !== currentProject || filter !== channelFilter) return;
   overview.channels = data.channels;
   channelCounts = data.counts;
 }

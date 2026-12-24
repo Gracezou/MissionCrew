@@ -598,6 +598,77 @@ def test_sidebar_groups_channels_by_slash_in_name():
     assert data["expandedWaiting"] == ["webshop:misc", "webshop:ops-deploy"]
 
 
+# 运行真实的直链查找和筛选逻辑，覆盖失效链接、过期响应和用户手动切换。
+_CHANNEL_FILTER_HOLD_SCRIPT = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert").strict;
+const stored = { "mc.channelFilter": "active" };
+const a = { id: "p:a", archived: true }, b = { id: "p:b", archived: true }, c = { id: "p:c" };
+const page = {
+  localStorage: { getItem: key => stored[key] ?? null, setItem: (key, value) => { stored[key] = value; } },
+  document: { addEventListener() {}, getElementById: () => ({ setAttribute() {} }) },
+  window: { addEventListener() {} }, location: { href: "example", pathname: "/p/chat/deleted" },
+  CHANNEL_FILTERS: new Set(["all", "active", "archived"]), channelFilter: "active",
+  currentProject: "p", currentTab: "chat", currentChan: c.id, closeTaskDialog() {},
+  overview: { projects: [{ id: "p" }], channels: [c] },
+  projChannels: () => page.overview.channels, missionCrewResourceReference: () => null,
+  selectChannel: id => { page.currentChan = id; },
+  fetch: async () => ({ ok: true, json: async () => ({ channels: [a, b, c] }) }),
+};
+vm.createContext(page);
+const js = file => fs.readFileSync(process.argv[1] + "/" + file + ".js", "utf8");
+vm.runInContext(js("ui").match(/const channelInFilter = .*/)[0], page);
+vm.runInContext(js("channels"), page);
+vm.runInContext(js("router"), page);
+page.renderSidebar = page.syncUrl = () => {};
+const check = (filter, saved = "active") => {
+  assert.equal(page.channelFilter, filter);
+  assert.equal(stored["mc.channelFilter"], saved);
+};
+(async () => {
+  // 失效链接和查找期间切换到别的页面，都不改变筛选和频道列表。
+  await page.applyRoute();
+  check("active");
+  page.location.pathname = "/p/chat/a";
+  const stale = page.applyRoute();
+  page.location.href = "other";
+  await stale;
+  check("active");
+  assert.deepEqual(page.overview.channels, [c]);
+  assert.equal(page.currentChan, c.id);
+  await page.applyRoute();
+  check("all");
+  assert.equal(page.currentChan, a.id);
+  assert.equal(page.releaseChannelFilterHold(a.id), false);
+  assert.equal(page.holdChannelFilterFor(b), true);
+  assert.equal(page.holdChannelFilterFor(c), false);
+  assert.equal(page.releaseChannelFilterHold(c.id), true);
+  check("active");
+  page.holdChannelFilterFor(a);
+  page.setChannelFilter("archived");
+  assert.equal(page.releaseChannelFilterHold(c.id), false);
+  check("archived", "archived");
+  page.holdChannelFilterFor(c);
+  check("all", "archived");
+  page.releaseChannelFilterHold(null, { refresh: false });
+  check("archived", "archived");
+  process.stdout.write("ok");
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+
+
+def test_channel_filter_route_hold_is_temporary():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the browser renderers")
+    web_js = Path(__file__).resolve().parents[1] / "missioncrew" / "web" / "js"
+    result = subprocess.run([node, "-e", _CHANNEL_FILTER_HOLD_SCRIPT, str(web_js)],
+                            text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "ok"
+
+
 # 回调时间由服务端写成 UTC 文本,页面换成浏览器时区:从 sidebar.js 取出相关的三段定义单独执行
 _LOCAL_TIME_SCRIPT = r"""
 const fs = require("fs");

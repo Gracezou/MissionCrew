@@ -56,17 +56,36 @@ def redact_audit_detail(detail: str) -> str:
     return _AUDIT_URL_CREDENTIAL.sub("://[已隐藏]@", detail)
 
 
+def _etag_matches(header: Optional[str], etag: str) -> bool:
+    """按 RFC 9110 弱比较匹配 If-None-Match（兼容代理/隧道改写成的 W/"..." 或多值列表）。"""
+    if not header:
+        return False
+    target = etag.removeprefix("W/").strip()
+    for token in header.split(","):
+        candidate = token.strip()
+        if candidate == "*" or candidate.removeprefix("W/").strip() == target:
+            return True
+    return False
+
+
+def etag_bytes_response(request: Request, content: bytes, media_type: str,
+                        headers: Optional[dict] = None) -> Response:
+    """带内容哈希 ETag + no-cache 的响应:浏览器每次使用前都回源校验,内容未变时
+    回 304 不传正文(刷新页面不再整份重下图片等文件),变了立即拿到新内容。
+    304 携带与 200 相同的头,浏览器沿用缓存条目时 CSP sandbox 等头保持一致。"""
+    etag = f'"{hashlib.sha1(content).hexdigest()}"'
+    headers = {**(headers or {}), "ETag": etag, "Cache-Control": "no-cache"}
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=content, media_type=media_type, headers=headers)
+
+
 def etag_json_response(request: Request, payload) -> Response:
     """带 ETag + no-cache 的 JSON 响应:高频轮询数据未变化时命中 304,
     浏览器 fetch 透明读缓存,前端无需感知。"""
     body = json.dumps(payload, ensure_ascii=False,
                       separators=(",", ":")).encode("utf-8")
-    etag = f'"{hashlib.sha1(body).hexdigest()}"'
-    headers = {"ETag": etag, "Cache-Control": "no-cache"}
-    if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers=headers)
-    return Response(content=body, media_type="application/json",
-                    headers=headers)
+    return etag_bytes_response(request, body, "application/json")
 
 
 @dataclass

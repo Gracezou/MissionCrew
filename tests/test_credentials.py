@@ -143,6 +143,20 @@ def test_messages_are_redacted_and_mention_offsets_stay_valid(seeded):
     assert seeded.get_message(msg_id)["content"] == "https://x/?k=[credential:WEIRD.KEY] pin 1234"
 
 
+def test_runtime_failure_redacts_credentials_before_summary_truncation(seeded):
+    _secret(seeded, "", "GITHUB", GITHUB)
+    run = seeded.add_chat_run("general", "lead", 1, 1, 0)
+    usage = seeded.start_runtime_usage(
+        backend_id="test", adapter="antigravity", mode="one_shot", transport="stdio")
+    # 模拟 CLI 在失败摘要中回显凭据，第二处恰好跨过调用历史的长度上限。
+    error = f"stderr: {GITHUB}".ljust(990) + GITHUB
+    seeded.finish_runtime_usage(usage, False, error)
+    seeded.update_chat_run(run, "failed", error=error)
+    redacted = error.replace(GITHUB, "[credential:GITHUB.TOKEN]")
+    assert seeded.get_chat_run(run)["error"] == redacted
+    assert seeded.list_runtime_usage()[0]["summary"] == redacted[:1000]
+
+
 def test_run_events_redact_values_split_across_stream_deltas(seeded):
     _secret(seeded, "", "GITHUB", GITHUB)
     run_id = seeded.add_chat_run("general", "lead", 1, 1, 0)

@@ -20,6 +20,13 @@ _USAGE_FIELDS = {
     "reasoning": "thinking_tokens", "cache_read": "cache_read_tokens",
     "total": "total_tokens",
 }
+_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _embedded_effort(model: str) -> str:
+    """识别模型名末尾的推理力度，如 gemini-4-neon-xhigh。"""
+    base, _, suffix = (model or "").strip().lower().rpartition("-")
+    return suffix if base and suffix in _EFFORT_LEVELS else ""
 
 
 class _Turn:
@@ -101,10 +108,16 @@ class AntigravityRuntimeProvider(RuntimeProvider):
         return probe_antigravity_usage(backend, timeout)
 
     def effort_catalog(self) -> dict[str, list[str]]:
-        return {"antigravity": ["low", "medium", "high"]}
+        return {"antigravity": list(_EFFORT_LEVELS)}
 
     def list_models(self, backend: Backend, timeout: int = 25) -> list[str]:
         return discover_models(backend, timeout)[0]
+
+    def list_model_catalog(
+            self, backend: Backend,
+            timeout: int = 25) -> tuple[list[str], dict[str, list[str]]]:
+        models = self.list_models(backend, timeout)
+        return models, {model: [level] for model in models if (level := _embedded_effort(model))}
 
     def execution_info(self, config: ExecutionConfig) -> RuntimeExecutionInfo:
         return RuntimeExecutionInfo(mode="one_shot", transport="antigravity-stream-json")
@@ -143,7 +156,8 @@ class AntigravityRuntimeProvider(RuntimeProvider):
             cmd.append("--sandbox=false")
         if config.backend.model:
             cmd += ["--model", config.backend.model]
-        if config.effort:
+        # agy 的模型名若已含力度，再传不同的 --effort 会与 --model 冲突。
+        if config.effort and not _embedded_effort(config.backend.model):
             cmd += ["--effort", config.effort]
         # cwd 不足以让 agy 的语言服务选中工作区;主目录也必须显式注册。
         workdir = str(Path(config.workdir).expanduser().resolve())
@@ -182,9 +196,10 @@ class AntigravityRuntimeProvider(RuntimeProvider):
         except OSError as exc:
             return RunResult(False, f"Antigravity 启动失败: {exc}")
         adapters._track_process(config, proc, command)
+        progress = adapters._ReadProgress()
 
         def read_stdout():
-            for line in proc.stdout:
+            for line in progress.lines(proc.stdout):
                 logs.append(line.rstrip())
                 try:
                     message = json.loads(line)
@@ -201,7 +216,7 @@ class AntigravityRuntimeProvider(RuntimeProvider):
                         return
 
         def read_stderr():
-            for line in proc.stderr:
+            for line in progress.lines(proc.stderr):
                 errors.append(line.rstrip())
                 safe_emit(config.emit, "stderr", line)
 
@@ -219,12 +234,11 @@ class AntigravityRuntimeProvider(RuntimeProvider):
             failure = f"执行超时({config.timeout}s)"
         finally:
             # 一轮一个进程;连同继承 stdout 的子进程一起回收,避免管道永不 EOF。
+            # result 事件是 stdout 的最后一行,必须读到 EOF 才能判定本轮结果。
             adapters._kill_process_group(proc)
-            for reader in readers:
-                reader.join(timeout=5)
+            drained = adapters._await_pipe_readers(readers, progress, limit=5 if failure else 60)
+            progress.stopped = True
             adapters._untrack_process(proc)
-            for pipe in (proc.stdout, proc.stderr):
-                pipe.close()
             try:
                 adapters._diagnostic_log_path(config, "antigravity").write_text(
                     "\n".join(logs) + "\n--- stderr ---\n" + "\n".join(errors))
@@ -242,8 +256,17 @@ class AntigravityRuntimeProvider(RuntimeProvider):
         if not failure and any("print timeout" in line.lower() for line in errors):
             failure = "Antigravity print timeout;本轮仅返回部分输出。"
         if not failure and (turn_error or proc.returncode != 0 or turn.result is None):
-            failure = str(result.get("error") or turn_error or "\n".join(errors) or
-                          f"Antigravity 未成功完成(status={result.get('status', 'missing result')}, exit={proc.returncode})")
+            failure = str(result.get("error") or turn_error or "")
+            if not failure:
+                # 没有明确错误时先写清本轮缺了什么。stderr 里常是"root agent idle;
+                # waiting ... for background task(s)"这类过程提示,只能附作上下文。
+                missing = "未返回 result 事件" if turn.result is None else "异常退出"
+                unread = "" if drained else ",输出管道未读完"
+                failure = f"Antigravity {missing}(exit={proc.returncode}{unread})"
+                if errors:
+                    failure += "\nstderr:\n" + "\n".join(list(errors)[-5:])
+        if not failure and not drained:
+            failure = "Antigravity 输出管道未读完，无法确认最终结果"
         if not failure and result.get("denied_actions"):
             failure = "Antigravity 有工具操作被拒绝: " + json.dumps(result["denied_actions"], ensure_ascii=False)
         if not failure and not output:

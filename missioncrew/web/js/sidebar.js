@@ -376,7 +376,10 @@ function insertComposerMention(id) {
   selection.addRange(range);
   savedComposerRange = range.cloneRange();
   hideMentionPicker();
-  if (box.id === "input") setComposerError();
+  if (box.id === "input") {
+    setComposerError();
+    saveCurrentChannelDraft();
+  }
 }
 
 function chooseComposerMention(id) {
@@ -405,14 +408,21 @@ function insertMention(id) {
 }
 
 function selectChannel(id, jump = true) {
+  if (id === currentChan) {
+    expandChannelGroupOf(id);
+    if (jump && currentTab !== "chat") switchTab("chat");
+    else { renderSidebar(); syncUrl(); }
+    pollMessages();
+    return;
+  }
+  saveCurrentChannelDraft();
+  // 新频道仍在所选筛选之外(放宽期间在侧栏点了另一个归档频道)就继续放宽,否则回到所选筛选
+  const nextChannel = overview.channels.find(channel => channel.id === id);
+  if (!nextChannel || !holdChannelFilterFor(nextChannel)) releaseChannelFilterHold(id);
   currentChan = id; lastMsgId = 0; lastMsgDate = "";
   firstMsgId = 0; chanHasEarlier = false;
   runCards.clear();
-  pendingUploads = [];
-  cancelAllChatUploads();   // 附件按频道落盘,换频道后旧频道的上传不再有意义
-  renderPendingUploads();
-  setComposerError();
-  applyStickyMentions();
+  restoreChannelDraft(id);
   updateChatRunControls([]);
   document.getElementById("msgs").innerHTML = "";
   if (jump && currentTab !== "chat") switchTab("chat");
@@ -806,7 +816,7 @@ async function pollMessages() {
   } catch (e) { /* 服务重启间隙,忽略 */ }
 }
 
-function composerPayload(box = document.getElementById("input")) {
+function readComposerState(box = document.getElementById("input"), { trim = true } = {}) {
   let content = "";
   let codePoints = 0;
   const mentions = [];
@@ -832,6 +842,7 @@ function composerPayload(box = document.getElementById("input")) {
   };
   box.childNodes.forEach(visit);
   if (!content.trim()) return { content: "", mentions: [] };
+  if (!trim) return { content, mentions };
 
   const leading = content.match(/^\s*/u)?.[0] || "";
   const trailing = content.match(/\s*$/u)?.[0] || "";
@@ -845,8 +856,13 @@ function composerPayload(box = document.getElementById("input")) {
   };
 }
 
+function composerPayload(box = document.getElementById("input")) {
+  return readComposerState(box, { trim: true });
+}
+
 function restoreComposerPayload(content, mentionSpans = [],
-                                box = document.getElementById("input")) {
+                                box = document.getElementById("input"),
+                                { focus = true } = {}) {
   const chars = Array.from(String(content || ""));
   const fragment = document.createDocumentFragment();
   let cursor = 0;
@@ -863,6 +879,10 @@ function restoreComposerPayload(content, mentionSpans = [],
   if (cursor < chars.length)
     fragment.appendChild(document.createTextNode(chars.slice(cursor).join("")));
   box.replaceChildren(fragment);
+  if (!focus) {
+    if (activeComposer.boxId === box.id) savedComposerRange = null;
+    return;
+  }
   const range = document.createRange();
   range.selectNodeContents(box);
   range.collapse(false);
@@ -873,11 +893,116 @@ function restoreComposerPayload(content, mentionSpans = [],
   box.focus();
 }
 
-/* ---------------- 频道附件:上传后随消息告知 Agent 本地路径 ---------------- */
-let pendingUploads = [];   // 已上传待随下一条消息发送的附件
-let uploadingFiles = [];   // 上传中/排队中的附件(带进度),完成后移入 pendingUploads
+/* ---------------- 频道草稿与附件:按频道独立保存正文/@提及与待发附件 ---------------- */
+// Channel.id 全局唯一。sessionStorage 隔离不同标签页，刷新时恢复自己的草稿。
+const channelDrafts = new Map();
+const pendingChatSends = new Set();
+let pendingUploads = [];   // 当前频道已上传待随下一条消息发送的附件
+let uploadingFiles = [];   // 上传中/排队中的附件(带 channelId 与进度),完成后归入对应频道
 let uploadSeq = 0;
 const UPLOAD_PENDING_ERROR = "附件仍在上传，请等待上传完成后再发送";
+
+function channelDraft(channelId) {
+  if (channelDrafts.has(channelId)) return channelDrafts.get(channelId);
+  try {
+    const draft = JSON.parse(sessionStorage.getItem("mc.channelDraft." + channelId));
+    if (!draft || typeof draft.content !== "string" || !Array.isArray(draft.mentions)
+        || !Array.isArray(draft.attachments)) return null;
+    draft.mentions = draft.mentions.filter(m => m && typeof m.role_id === "string"
+      && Number.isInteger(m.start) && Number.isInteger(m.end) && m.start >= 0 && m.end > m.start);
+    draft.attachments = draft.attachments.filter(a => a && typeof a.name === "string"
+      && typeof a.path === "string" && a.path);
+    channelDrafts.set(channelId, draft);
+    return draft;
+  } catch (_) { return null; }
+}
+
+function setChannelDraft(channelId, draft) {
+  if (!channelId) return;
+  if (!draft?.content && !draft?.attachments.length) draft = null;
+  const key = "mc.channelDraft." + channelId;
+  // 当前页始终用内存副本。疑似密钥不写进浏览器存储，也清除之前可能保存的前缀。
+  channelDrafts.set(channelId, draft);
+  try {
+    if (draft && !detectSecret(draft.content)) sessionStorage.setItem(key, JSON.stringify(draft));
+    else sessionStorage.removeItem(key);
+  } catch (_) { /* 存储不可用时仍可切频道和发送 */ }
+}
+
+function readCurrentComposerDraft() {
+  const box = document.getElementById("input");
+  const text = !box || composerHoldsOnlySticky(box)
+    ? { content: "", mentions: [] }
+    : readComposerState(box, { trim: false });
+  return {
+    content: text.content,
+    mentions: text.mentions,
+    attachments: pendingUploads.slice(),
+  };
+}
+
+function saveCurrentChannelDraft() {
+  if (currentChan) setChannelDraft(currentChan, readCurrentComposerDraft());
+}
+
+function resetChatComposerUi() {
+  const box = document.getElementById("input");
+  if (box) box.replaceChildren();
+  pendingUploads = [];
+  savedComposerRange = null;
+  hideMentionPicker();
+  setComposerError();
+  renderPendingUploads();
+}
+
+function restoreChannelDraft(channelId) {
+  const box = document.getElementById("input");
+  const draft = channelDraft(channelId);
+  pendingUploads = draft?.attachments.slice() || [];
+  hideMentionPicker();
+  savedComposerRange = null;
+  setComposerError();
+  if (box) {
+    if (draft?.content) {
+      restoreComposerPayload(draft.content, draft.mentions, box, { focus: false });
+    } else {
+      box.replaceChildren();
+      applyStickyMentions({ focus: false });
+    }
+  }
+  renderPendingUploads();
+}
+
+function uploadingFilesForChannel(channelId = currentChan) {
+  return channelId ? uploadingFiles.filter(entry => entry.channelId === channelId) : [];
+}
+
+function appendChannelAttachment(channelId, item) {
+  if (!channelId || !item) return;
+  if (channelId === currentChan) {
+    pendingUploads.push(item);
+    saveCurrentChannelDraft();
+    return;
+  }
+  const existing = channelDraft(channelId) || { content: "", mentions: [], attachments: [] };
+  setChannelDraft(channelId, {
+    ...existing,
+    attachments: [...existing.attachments, item],
+  });
+}
+
+function discardChannelDraft(channelId) {
+  if (!channelId) return;
+  // 只在删除成功后清理。迟到的上传或发送失败回调不能再写回已删除的草稿。
+  for (const entry of uploadingFilesForChannel(channelId)) {
+    entry.controller.abort();
+    releaseUploadEntry(entry);
+  }
+  for (const send of pendingChatSends)
+    if (send.channelId === channelId) pendingChatSends.delete(send);
+  setChannelDraft(channelId, null);
+  if (channelId === currentChan) resetChatComposerUi();
+}
 
 // 粘贴文本超过任一阈值时不再塞进输入框,改为转成 .txt 附件
 const PASTE_FILE_MIN_CHARS = 1500;
@@ -927,14 +1052,14 @@ function uploadProgressLabel(ratio, started = true) {
 }
 
 /* 主输入框附件:先把全部文件登记成上传中的条目,用户立刻看到附件条和进度;
-   再按顺序逐个上传,完成一个就移入 pendingUploads,保持选择顺序。 */
+   再按顺序逐个上传,完成一个就归入所属频道的待发附件(切页面或切频道后继续在后台完成)。 */
 async function addChatAttachments(files) {
   if (!currentChan || !files.length) return;
   const channelId = currentChan;
   const entries = files.map(file => {
     const isImage = String(file.type || "").startsWith("image/");
     return {
-      id: `upload-${++uploadSeq}`, file, display: file.name || "粘贴的图片",
+      id: `upload-${++uploadSeq}`, channelId, file, display: file.name || "粘贴的图片",
       is_image: isImage, url: isImage ? URL.createObjectURL(file) : "",
       started: false, progress: 0, controller: new AbortController(),
     };
@@ -943,18 +1068,20 @@ async function addChatAttachments(files) {
   renderPendingUploads();
   for (const entry of entries) {
     const { signal } = entry.controller;
-    if (signal.aborted) continue;   // 排队期间已被移除或切换了频道
+    if (signal.aborted) continue;   // 排队期间已被移除或频道被删除
     entry.started = true;
     updateUploadProgress(entry, 0);
     const item = await uploadChatFile(entry.file, channelId, {
       signal, onProgress: ratio => updateUploadProgress(entry, ratio),
     });
+    if (signal.aborted) continue;
     releaseUploadEntry(entry);
-    if (item && !signal.aborted && currentChan === channelId) pendingUploads.push(item);
-    renderPendingUploads();
+    if (item) appendChannelAttachment(channelId, item);
+    if (currentChan === channelId) renderPendingUploads();
   }
-  // 发送被"仍在上传"拦下时,全部传完即撤掉这条提示
-  if (!uploadingFiles.length
+  // 发送被"仍在上传"拦下时,当前频道全部传完即撤掉这条提示
+  if (currentChan === channelId
+      && !uploadingFilesForChannel(channelId).length
       && document.getElementById("composer-error")?.textContent === UPLOAD_PENDING_ERROR)
     setComposerError();
 }
@@ -968,15 +1095,14 @@ function releaseUploadEntry(entry) {
 function cancelChatUpload(id) {
   const entry = uploadingFiles.find(item => item.id === id);
   if (!entry) return;
+  const { channelId } = entry;
   entry.controller.abort();
   releaseUploadEntry(entry);
-  renderPendingUploads();
-}
-
-function cancelAllChatUploads() {
-  for (const entry of uploadingFiles.slice()) {
-    entry.controller.abort();
-    releaseUploadEntry(entry);
+  if (currentChan === channelId) {
+    renderPendingUploads();
+    if (!uploadingFilesForChannel(channelId).length
+        && document.getElementById("composer-error")?.textContent === UPLOAD_PENDING_ERROR)
+      setComposerError();
   }
 }
 
@@ -1044,6 +1170,7 @@ function bindGlobalDropGuard() {
 
 function removePendingUpload(index) {
   pendingUploads.splice(index, 1);
+  saveCurrentChannelDraft();
   renderPendingUploads();
 }
 
@@ -1079,9 +1206,10 @@ function uploadingChipHtml(entry) {
 function renderPendingUploads() {
   const wrap = document.getElementById("composer-attachments");
   if (!wrap) return;
-  wrap.hidden = !pendingUploads.length && !uploadingFiles.length;
+  const uploading = uploadingFilesForChannel(currentChan);
+  wrap.hidden = !pendingUploads.length && !uploading.length;
   wrap.innerHTML = attachmentChipsHtml(pendingUploads, "removePendingUpload")
-    + uploadingFiles.map(uploadingChipHtml).join("");
+    + uploading.map(uploadingChipHtml).join("");
 }
 
 function attachmentBlock(attachments) {
@@ -1164,19 +1292,42 @@ function applyStickyMentions({ focus = false } = {}) {
   box.focus();
 }
 
+function restoreFailedSend(channelId, draft) {
+  const active = currentChan === channelId;
+  const newer = active ? readCurrentComposerDraft() : channelDraft(channelId);
+  if (newer?.content && draft.content) {
+    // 不把两条消息的指令和提及拼到一起，也不覆盖用户刚写的新内容。
+    const notice = draft.attachments.length ? "上条消息的附件已退回，" : "已有新草稿，";
+    toast(notice + "点击查看上条未发送的正文", "error", 30000,
+      () => uiAlert(draft.content, "未发送的消息"));
+  }
+  const restored = {
+    ...(newer?.content ? newer : draft),
+    attachments: [...draft.attachments, ...(newer?.attachments || [])],
+  };
+  setChannelDraft(channelId, restored);
+  if (!active) return;
+  if (!newer.content && draft.content)
+    restoreComposerPayload(draft.content, draft.mentions, document.getElementById("input"),
+      { focus: false });
+  pendingUploads = restored.attachments.slice();
+  renderPendingUploads();
+}
+
 async function send() {
   const box = document.getElementById("input");
+  const chan = currentChan;
   const payload = composerPayload();
   const { mentions } = payload;
   const attachments = pendingUploads.slice();
   let content = payload.content;
-  if (uploadingFiles.length) {
+  if (uploadingFilesForChannel(chan).length) {
     // 不能先发正文、附件稍后补:Agent 只会从这条消息里拿到附件路径
     setComposerError(UPLOAD_PENDING_ERROR);
     return;
   }
-  if ((!content && !attachments.length) || !currentChan) return;
-  if (projChannels().find(channel => channel.id === currentChan)?.archived) {
+  if ((!content && !attachments.length) || !chan) return;
+  if (projChannels().find(channel => channel.id === chan)?.archived) {
     toast("频道已归档，请先恢复后再发送消息", "error");
     return;
   }
@@ -1188,6 +1339,11 @@ async function send() {
   }
   // 疑似密钥先问一句:存成凭据或返回修改时不发送,输入框内容原样保留
   if (!await confirmSecretInMessage(content, box)) return;
+  // 等待确认时可能已经切换频道、再次提交或改写草稿。只提交当时确认的内容。
+  if (currentChan !== chan || uploadingFilesForChannel(chan).length
+      || JSON.stringify(composerPayload(box)) !== JSON.stringify(payload)
+      || pendingUploads.length !== attachments.length
+      || attachments.some((item, i) => item !== pendingUploads[i])) return;
   setComposerError();
   // 附件路径追加在正文尾部，不影响前面提及范围的字符偏移
   if (attachments.length)
@@ -1195,22 +1351,25 @@ async function send() {
   const hadFocus = document.activeElement === box;
   box.replaceChildren();
   pendingUploads = [];
+  setChannelDraft(chan, null);
   renderPendingUploads();
   savedComposerRange = null;
   hideMentionPicker();
   rememberStickyMentions(mentions);
   applyStickyMentions({ focus: hadFocus });
+  const sending = { channelId: chan };
+  pendingChatSends.add(sending);
   try {
-    await api("POST", `/api/chat/${currentChan}/messages`,
+    await api("POST", `/api/chat/${chan}/messages`,
               { author: "human", content, mentions,
                 context: attachments.length ? { attachments } : {} });
   } catch (e) {
-    pendingUploads = attachments;   // 发送失败时附件退回待发区
-    renderPendingUploads();
-    restoreComposerPayload(payload.content, mentions);  // 还原结构化提及，不降级成文本
+    if (pendingChatSends.has(sending)) restoreFailedSend(chan, { ...payload, attachments });
     return;
+  } finally {
+    pendingChatSends.delete(sending);
   }
-  await pollMessages();
+  if (currentChan === chan) await pollMessages();
 }
 
 async function clearChatContext() {
@@ -1280,6 +1439,7 @@ function bindComposerEvents(boxId, pickerId, onSubmit, onFiles = null) {
       box.replaceChildren();
     rememberComposerSelection();
     updateMentionPicker();
+    if (boxId === "input") saveCurrentChannelDraft();
   });
   box.addEventListener("keyup", rememberComposerSelection);
   box.addEventListener("mouseup", rememberComposerSelection);

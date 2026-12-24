@@ -19,6 +19,7 @@ from .models import (GITHUB_ENVIRONMENT, GITHUB_TOKEN_VARIABLE, LEGACY_GITHUB_TO
 from .redaction import redact_text, redaction_pairs
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS projects  (id TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS backends  (id TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks     (id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -73,6 +74,9 @@ CREATE TABLE IF NOT EXISTS chat_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_chat_runs_finished ON chat_runs(finished_at);
 CREATE INDEX IF NOT EXISTS idx_chat_runs_chain ON chat_runs(root_id, channel);
+CREATE INDEX IF NOT EXISTS idx_chat_runs_channel ON chat_runs(channel, id);
+CREATE INDEX IF NOT EXISTS idx_chat_runs_status ON chat_runs(status, channel);
+CREATE INDEX IF NOT EXISTS idx_chat_runs_trigger_role ON chat_runs(trigger_message_id, role_id);
 -- 角色登记的一次性回调:到点(fire_at)或所盯的频道/Task 有更新时,在登记的
 -- 频道(channel)以平台消息重新启动该角色。watch_kind 为空只看时间;只盯更新、
 -- 没给时间的回调到 expires_at 仍无更新就过期。baseline 是登记时的对照基线:
@@ -246,6 +250,7 @@ class Store:
         with self._conn:
             self._conn.execute("BEGIN IMMEDIATE")  # 多个进程打开旧库时串行检查和补列。
             self._migrate_chat_runs()
+            self._migrate_chat_messages(once=True)
         # 旧阶段式受控资源表从未接入执行链,已由 credentials 取代
         self._conn.execute("DROP TABLE IF EXISTS resources")
         # 脱敏用的 (原文, 占位符) 缓存;凭据经本实例写入时作废重建
@@ -253,7 +258,6 @@ class Store:
         self._migrate_backend_commands()
         self._migrate_automation_runs()
         self._migrate_automation_webhooks()
-        self._migrate_chat_messages()
         self._migrate_runtime_usage()
         self._migrate_chat_sessions()
         self._migrate_agent_tokens()
@@ -582,7 +586,7 @@ class Store:
                 changed += 1
         return changed
 
-    def _migrate_chat_messages(self) -> int:
+    def _migrate_chat_messages(self, *, once: bool = False) -> int:
         """升级聊天消息字段，并修复旧版末尾 4000 字符回复。
 
         旧数据库不会因 ``CREATE TABLE IF NOT EXISTS`` 自动增加列；旧适配器又把
@@ -600,8 +604,14 @@ class Store:
                 self._conn.execute(
                     f"ALTER TABLE messages ADD COLUMN {name} TEXT DEFAULT {default}")
 
+        # 当前消息也可以合法地缺少 model 或 effort。启动只回填一次，标记与回填同事务提交。
+        if once and self._conn.execute(
+                "SELECT 1 FROM schema_meta WHERE key='chat_messages_migrated'").fetchone():
+            return 0
+
         rows = self._conn.execute(
-            "SELECT m.*, r.id AS run_id, r.backend_id AS run_backend_id "
+            "SELECT m.id, m.runtime_id, m.model, m.effort, m.content, "
+            "r.id AS run_id, r.backend_id AS run_backend_id "
             "FROM messages m LEFT JOIN chat_runs r ON r.id=("
             "  SELECT r2.id FROM chat_runs r2 "
             "  WHERE r2.trigger_message_id=m.reply_to AND r2.role_id=m.author "
@@ -615,13 +625,11 @@ class Store:
             runtime_id, model, effort = row["runtime_id"], row["model"], row["effort"]
             content = row["content"]
             run_id = row["run_id"]
-            events = self._conn.execute(
-                "SELECT kind, content FROM run_events WHERE run_id=? ORDER BY id",
-                (run_id,),
-            ).fetchall() if run_id else []
-
             if run_id and (not runtime_id or not model or not effort):
-                prompt = "".join(e["content"] for e in events if e["kind"] == "input")
+                # 旧提示词可能被拆在多条事件中，先拼接再匹配执行组合。
+                prompt = "".join(e["content"] for e in self._conn.execute(
+                    "SELECT content FROM run_events WHERE run_id=? AND kind='input' ORDER BY id",
+                    (run_id,)))
                 combo = next((line.removeprefix("固定执行组合:")
                               for line in prompt.splitlines()
                               if line.startswith("固定执行组合:")), "")
@@ -637,7 +645,10 @@ class Store:
             if model == "(CLI 默认)":
                 model = ""
 
-            if len(content) == 4000 and events:
+            if run_id and len(content) == 4000:
+                events = self._conn.execute(
+                    "SELECT kind, content FROM run_events WHERE run_id=? ORDER BY id",
+                    (run_id,)).fetchall()
                 candidates = []
                 for kind in ("text", "stdout"):
                     last = next((i for i in range(len(events) - 1, -1, -1)
@@ -661,7 +672,9 @@ class Store:
                     "UPDATE messages SET runtime_id=?, model=?, effort=?, content=? "
                     "WHERE id=?", (*after, row["id"]))
                 changed += 1
-        self._conn.commit()
+        if once:
+            self._conn.execute(
+                "INSERT INTO schema_meta(key, value) VALUES('chat_messages_migrated', '1')")
         return changed
 
     def _migrate_agent_tokens(self) -> int:
@@ -988,7 +1001,7 @@ class Store:
             "UPDATE runtime_usage SET status=?, success=?, summary=?, finished_at=? "
             "WHERE id=? AND status='running'",
             (status, int(success and not interrupted),
-             str(summary or "")[:1000], time.time(), usage_id),
+             self.redact_credentials(str(summary or ""))[:1000], time.time(), usage_id),
         )
 
     def reconcile_runtime_usage(self) -> int:
@@ -1823,7 +1836,7 @@ class Store:
                 "model=CASE WHEN ?='' THEN model ELSE ? END, "
                 "effort=CASE WHEN ?='' THEN effort ELSE ? END "
                 "WHERE id=? AND status NOT IN ('stopped','interrupted','merged')",
-                (status, backend_id, error, finished,
+                (status, backend_id, self.redact_credentials(error) if error else "", finished,
                  model, model, effort, effort, run_id),
             )
             self._conn.commit()

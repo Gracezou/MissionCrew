@@ -26,7 +26,7 @@ import uuid
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional, TextIO
 
 from . import acp
 from . import clis as _clis
@@ -804,6 +804,36 @@ def _kill_process_group(proc: subprocess.Popen) -> None:
         pass
 
 
+@dataclass
+class _ReadProgress:
+    """记录两条管道的读取进度；管道由读线程关闭，以免主线程在 close 时阻塞。"""
+
+    last_line: float = 0.0
+    stopped: bool = False
+
+    def lines(self, pipe: TextIO) -> Iterator[str]:
+        with pipe:
+            for line in pipe:
+                if self.stopped:
+                    return
+                self.last_line = time.monotonic()
+                yield line
+
+
+def _await_pipe_readers(readers: list[threading.Thread], progress: _ReadProgress,
+                        idle: float = 5.0, limit: float = 60.0) -> bool:
+    """进程退出后等待读线程消化积压，直到 EOF、长时间无进展或达到总时限。"""
+    started = time.monotonic()
+    while True:
+        for reader in readers:
+            reader.join(timeout=0.1)
+        if not any(reader.is_alive() for reader in readers):
+            return True
+        now = time.monotonic()
+        if now - max(started, progress.last_line) >= idle or now - started >= limit:
+            return False
+
+
 def _summarize_tool_result(content) -> str:
     """tool_result 的 content 可能是字符串或内容块列表,压成一行摘要。"""
     if isinstance(content, list):
@@ -1234,11 +1264,12 @@ class CliAdapter:
 
         # codex 的 stderr 是分节的过程日志,解析后再上报;其余 CLI 原样透传
         codex_err = _CodexStderrParser(emit) if self.adapter_name == "codex" else None
+        progress = _ReadProgress()
 
         def _drain(pipe, kind):
             nonlocal session_mismatch
             check_id = cfg.require_session_resume and structured_json and kind == "stdout"
-            for raw in pipe:
+            for raw in progress.lines(pipe):
                 line = raw.rstrip("\n")
                 if not line.strip():
                     continue
@@ -1289,23 +1320,24 @@ class CliAdapter:
         except subprocess.TimeoutExpired:
             _kill_process_group(proc)
             _untrack_process(proc)
-            for r in readers:
-                r.join(timeout=3)
+            _await_pipe_readers(readers, progress, limit=3)
+            progress.stopped = True
             _write_log()
             return RunResult(False, f"执行超时({cfg.timeout}s)")
-        for r in readers:
-            r.join(timeout=5)
-        if session_mismatch:
-            _clear_session(cfg)
+        drained = _await_pipe_readers(readers, progress, limit=5)
+        if not drained:
+            # 孙进程可能仍握着管道，先结束进程组，再让读线程处理剩余的积压。
+            _kill_process_group(proc)
+            drained = _await_pipe_readers(readers, progress, idle=3)
+            progress.stopped = True
+        # 最后一批积压事件也可能包含其他会话的句柄，必须等两条管道都处理完再判断。
+        if session_mismatch or not drained:
             _untrack_process(proc)
             _write_log()
-            return RunResult(False, "Runtime 返回了不同的原生会话，已停止续跑")
-        if any(r.is_alive() for r in readers):
-            # 子进程已退出但孙进程仍握着管道:结束进程组促成 EOF,
-            # 避免回复被后续输出污染、事件在 run 结束后继续增长
-            _kill_process_group(proc)
-            for r in readers:
-                r.join(timeout=3)
+            if session_mismatch:
+                _clear_session(cfg)
+                return RunResult(False, "Runtime 返回了不同的原生会话，已停止续跑")
+            return RunResult(False, "Runtime 输出管道未读完，无法确认最终结果")
         raw_out = "\n".join(out_full).strip() or "\n".join(err_full).strip()
         _write_log()
         # stream-json:回复取 result 事件;异常中断没等到 result 时退回已解析

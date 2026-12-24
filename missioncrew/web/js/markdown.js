@@ -169,12 +169,15 @@ function markdownInlineWithTokens(source, tokens) {
       return hold(`<a href="#" data-doc-link="${esc(href)}" ` +
         `onclick="return openMarkdownDocumentLink(event,this.dataset.docLink)">${safeLabel}</a>`);
     });
+  // 保留路径和标识符内的下划线，仅在词边界匹配 _强调_ 和 __加粗__。
   let html = esc(value)
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/__([^_]+)__/g, "<strong>$1</strong>")
+    .replace(/(^|[^\p{L}\p{N}_])__([^_\s](?:[^_]*[^_\s])?)__(?![\p{L}\p{N}_])/gu,
+      "$1<strong>$2</strong>")
     .replace(/~~([^~]+)~~/g, "<del>$1</del>")
     .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>")
-    .replace(/(^|[^_])_([^_\n]+)_/g, "$1<em>$2</em>")
+    .replace(/(^|[^\p{L}\p{N}_])_([^_\s](?:[^_\n]*[^_\s])?)_(?![\p{L}\p{N}_])/gu,
+      "$1<em>$2</em>")
     .replace(MARKDOWN_ESCAPED_CHAR, (_, code) => esc(String.fromCharCode(Number(code))));
   return html.replace(/\uE000(\d+)\uE001/g, (_, index) => tokens[Number(index)]);
 }

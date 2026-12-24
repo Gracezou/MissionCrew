@@ -13,7 +13,7 @@ from missioncrew.api import create_app
 from missioncrew.collab.agent_tools import DispatchInactiveError
 from missioncrew.collab.chat import ChatEngine
 from missioncrew.collab.documents import library_for
-from missioncrew.collab.workspace import chat_workspace_dir
+from missioncrew.collab.workspace import chat_workspace_dir, platform_history_dir
 from missioncrew.core.models import (Backend, Channel, DEFAULT_MAX_CHAIN_RUNS,
                                      Project, RunResult)
 from missioncrew.runtime import adapters, runtime_manager
@@ -223,6 +223,9 @@ def test_disabled_role_cannot_be_selected_or_dispatched(chat, seeded):
     assert seeded._query("SELECT * FROM chat_runs") == []
     assert _log(seeded)[-1]["content"] == "@dev 不存在，本次不触发执行。"
     assert "停用" not in _log(seeded)[-1]["content"]
+    path = platform_history_dir("webshop", "general") / "channel-history.json"
+    history = json.loads(path.read_text(encoding="utf-8"))
+    assert history["last_message_id"] == _log(seeded)[-1]["id"]
 
 
 def test_disabled_role_is_absent_from_orchestrator_roster(seeded):
@@ -699,6 +702,9 @@ def test_chain_run_budget(chat, seeded):
     assert any("执行数已达上限(3)" in m["content"] for m in msgs
                if m["author_type"] == "platform")
     assert seeded.count_chain_runs(root) == project.max_chain_runs
+    path = platform_history_dir("webshop", "general") / "channel-history.json"
+    history = json.loads(path.read_text(encoding="utf-8"))
+    assert history["messages"][-1]["content"] == msgs[-1]["content"]
 
 
 def test_default_chain_run_budget_is_one_hundred(seeded):
@@ -1341,6 +1347,91 @@ def test_channel_history_uses_one_roster_for_all_views(chat, seeded, orchestrato
         roster.assert_not_called()
 
 
+@pytest.mark.parametrize("operation", ["message", "interaction", "stop", "recovery"])
+def test_slow_history_does_not_block_other_channels(chat, seeded, monkeypatch, operation):
+    """嵌套发布与停止都只在释放运行状态锁后写入各自频道的文件。"""
+    seeded.put_channel(Channel(id="webshop:other", name="other", project_id="webshop"))
+    path = platform_history_dir("webshop", "general") / "channel-history.json"
+    entered, release = threading.Event(), threading.Event()
+    write = chat._atomic_write_text
+
+    def slow_write(target, content):
+        if target == path:
+            entered.set()
+            assert release.wait(10)
+        write(target, content)
+
+    monkeypatch.setattr(chat, "_atomic_write_text", slow_write)
+    msg = seeded.add_message("general", "human", "human", "起始", ["dev"])
+    run = seeded.add_chat_run("general", "dev", msg, msg, 0)
+
+    def publish():
+        if operation == "interaction":
+            chat._request_runtime_interaction(run, "std-1", "permission_request", {}, 0)
+        elif operation == "stop":
+            chat.stop_channel_agents("general")
+        elif operation == "recovery":
+            seeded.update_chat_run(run, "interrupted")
+            # 模拟没有空余执行位，验证续跑消息不依赖后续执行才写进历史。
+            monkeypatch.setattr(chat, "_schedule", lambda *_args: None)
+            chat.recover_run(run)
+        else:
+            chat.post("general", "platform", "消息", author_type="platform")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(publish)
+        try:
+            assert entered.wait(5)
+            other = pool.submit(chat.post, "webshop:other", "platform", "独立消息", "platform")
+            assert other.result(timeout=3) > 0
+        finally:
+            release.set()
+        first.result(timeout=5)
+    history = json.loads(path.read_text(encoding="utf-8"))
+    assert history["message_count"] == 2
+    assert history["last_message_id"] == _log(seeded)[-1]["id"]
+
+
+def test_history_rebuilds_after_a_failed_write_without_reposting(chat, seeded, caplog):
+    with patch.object(chat, "_atomic_write_text", side_effect=OSError("disk full")):
+        first = chat.post("general", "platform", "首条", author_type="platform")
+    assert "刷新频道历史失败" in caplog.text
+    second = chat.post("general", "platform", "次条", author_type="platform")
+    path = platform_history_dir("webshop", "general") / "channel-history.json"
+    messages = json.loads(path.read_text(encoding="utf-8"))["messages"]
+    assert [message["id"] for message in messages] == [first, second]
+
+
+def test_history_uses_current_boundary_and_resolves_document_root_once(chat, seeded):
+    channel = seeded.get_channel("general")
+    marker = chat.clear_context(channel.id)["marker_id"]
+    root = library_for("webshop").root
+    lead = chat_workspace_dir("webshop", channel.id, "lead")
+    worker = chat_workspace_dir("webshop", channel.id, "dev")
+    for directory in (lead, worker):
+        directory.mkdir(parents=True, exist_ok=True)
+    for i in range(5):
+        content = f"{root}/{i}.md @dev"
+        seeded.add_message(channel.id, "human", "human", content, ["dev"],
+                           mention_spans=[{"role_id": "dev", "start": content.index("@"),
+                                           "end": len(content)}])
+    with patch.object(chat, "_history_document_normalizer",
+                      wraps=chat._history_document_normalizer) as prepare:
+        canonical = chat._write_channel_history(channel)
+        prepare.assert_called_once_with("webshop")
+    assert canonical.read_bytes() == (lead / "channel-history.json").read_bytes()
+    for directory in (lead, worker):
+        history = json.loads((directory / "channel-history.json").read_text(encoding="utf-8"))
+        assert history["channel"]["context_start_message_id"] == marker
+        last = history["messages"][-1]
+        assert last["content"] == "/resources/webshop/documents/4.md @dev"
+        if directory == lead:
+            [span] = last["mention_spans"]
+            assert last["content"][span["start"]:span["end"]] == "@dev"
+        else:
+            assert "mention_spans" not in last
+
+
 def test_lead_dispatcher_role_seeded(seeded):
     lead = seeded.get_role("webshop", "lead")
     assert lead is not None
@@ -1563,7 +1654,6 @@ def _wake_token_row(store, run_id):
 def test_runtime_wake_begin_issues_run_bound_token_before_turn_runs(chat, seeded):
     """自唤醒 turn 开始:先落成运行并签发绑定该运行的 Agent Tool 令牌,
     turn 内的平台写操作才有身份;收尾时发布汇报、撤销令牌、删除令牌文件。"""
-    from missioncrew.collab.workspace import chat_workspace_dir
     seeded.put_chat_session("general::dev", "general", "dev", "mock-claude",
                             "claude_code", "/tmp", "native-1", "v1")
     bound = chat._begin_runtime_wake({
@@ -1620,7 +1710,6 @@ def test_runtime_wake_begin_issues_run_bound_token_before_turn_runs(chat, seeded
 def test_runtime_wake_finish_without_output_closes_run_as_failed(chat, seeded):
     """已落成的唤醒运行没有输出或进程中途被关:记失败、补平台消息、撤销令牌,
     不能悬在 running。"""
-    from missioncrew.collab.workspace import chat_workspace_dir
     seeded.put_chat_session("general::dev", "general", "dev", "mock-claude",
                             "claude_code", "/tmp", "native-1", "v1")
     bound = chat._begin_runtime_wake({

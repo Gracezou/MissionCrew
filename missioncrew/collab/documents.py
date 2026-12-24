@@ -7,6 +7,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path, PurePosixPath
+from typing import Callable
 
 from ..core.config import projects_dir
 from .resource_urls import missioncrew_resource_url
@@ -50,7 +51,12 @@ def normalize_document_resource_urls(text: str, project_id: str,
     Runtime 仍需真实路径读写，但频道消息、动作消息和失败摘要不能把平台
     数据目录当成 Web 链接发布。workspace 符号链接使用单独模式兼容。
     """
-    normalized = str(text)
+    return document_url_normalizer(project_id, local_roots)(text)
+
+
+def document_url_normalizer(project_id: str, local_roots: list[str | Path]
+                            ) -> Callable[[str], str]:
+    """批量转换历史时只解析一次目录和链接，下一次刷新重新解析以支持迁移。"""
     resource_root = document_resource_url(project_id)
     roots: set[str] = set()
     for value in local_roots:
@@ -62,11 +68,10 @@ def normalize_document_resource_urls(text: str, project_id: str,
             roots.add(str(path.resolve()).rstrip("/"))
         except OSError:
             pass
-    for root in sorted(roots, key=len, reverse=True):
-        if root:
-            normalized = re.sub(
-                re.escape(root) + r"(?=$|[/\s`\"'()<>\[\]])",
-                resource_root, normalized)
+    exact_roots = [
+        (root, re.compile(re.escape(root) + r"(?=$|[/\s`\"'()<>\[\]])"))
+        for root in sorted(roots, key=len, reverse=True) if root
+    ]
 
     # Agent 常回显 harness 中的 documents 符号链接，而不是它解析后的真实
     # 文档库目录。只替换链接根；后续相对路径原样保留为资源 URL 路径。
@@ -75,12 +80,23 @@ def normalize_document_resource_urls(text: str, project_id: str,
         rf"/?[^\s`\"'()<>\[\]]*?\.missioncrew/agent-workspaces/"
         rf"{safe_project}/[^\s`\"'()<>\[\]]*?/\.missioncrew/documents"
     )
-    normalized = workspace_root.sub(resource_root, normalized)
     task_root = re.compile(
         r"/?[^\s`\"'()<>\[\]]*?\.missioncrew/workspaces/"
         r"[^\s`\"'()<>\[\]]*?/\.missioncrew/documents"
     )
-    return task_root.sub(resource_root, normalized)
+
+    def normalize(text: str) -> str:
+        normalized = str(text)
+        for root, pattern in exact_roots:
+            if root in normalized:
+                normalized = pattern.sub(resource_root, normalized)
+        if ".missioncrew/agent-workspaces/" in normalized:
+            normalized = workspace_root.sub(resource_root, normalized)
+        if ".missioncrew/workspaces/" in normalized:
+            normalized = task_root.sub(resource_root, normalized)
+        return normalized
+
+    return normalize
 
 
 class VersionedFileLibrary:

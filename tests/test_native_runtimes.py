@@ -362,6 +362,48 @@ def test_claude_usage_falls_back_to_stream_rate_limit_event(tmp_path):
     assert not any("rate_limit" in text for _, text in events)
 
 
+def test_claude_rate_limit_sample_survives_provider_restart(tmp_path):
+    first = ClaudeRuntimeProvider(_Fallback(), _fake_command("claude_code"))
+    config = _config(tmp_path, "claude_code", "RATE_LIMIT", {}, [])
+    try:
+        assert first.start(config).success
+        sampled = first.account_usage(config.backend)
+    finally:
+        first.shutdown()
+
+    # 服务重启 = 新的 provider 实例:不运行角色也能从数据目录读回上一次采样
+    restarted = ClaudeRuntimeProvider(_Fallback(), _fake_command("claude_code"))
+    try:
+        snapshot = restarted.account_usage(config.backend)
+    finally:
+        restarted.shutdown()
+    assert snapshot.source == "claude_stream_rate_limit"
+    assert [(w.key, w.used_percent) for w in snapshot.windows] == [
+        ("session", 42), ("weekly", 4)]
+    assert snapshot.fetched_at == sampled.fetched_at
+
+
+def test_claude_rate_limit_cache_only_records_usable_windows():
+    from missioncrew.core.config import claude_rate_limits_path
+
+    path = claude_rate_limits_path()
+    path.write_text("invalid JSON", encoding="utf-8")
+    provider = ClaudeRuntimeProvider(_Fallback(), _fake_command("claude_code"))
+    try:
+        provider._record_rate_limit("a", {"unifiedWindows": {
+            "five_hour": {"utilization": 0.42, "resetsAt": 1234567890, "extra": "private"},
+            "seven_day": {"utilization": "invalid"},
+            "unknown": {"utilization": 0.75},
+        }})
+        provider._record_rate_limit("a", {"unifiedWindows": {}})
+        provider._record_rate_limit("a", {"unifiedWindows": {"five_hour": {}}})
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert data["a"]["rate_limit_info"] == {"unifiedWindows": {
+            "five_hour": {"utilization": 0.42, "resetsAt": 1234567890}}}
+    finally:
+        provider.shutdown()
+
+
 def test_claude_session_approval_echoes_native_permission_suggestion(tmp_path):
     provider = ClaudeRuntimeProvider(_Fallback(), _fake_command("claude_code"))
     requests = []

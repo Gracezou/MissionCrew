@@ -102,6 +102,38 @@ def test_print_cli_explicit_resume_rejects_a_different_reported_session(tmp_path
         '{"type":"tool_use","input":{"sessionId":"tool-argument"}}', envelope_only=True) == ""
 
 
+def test_print_cli_checks_session_after_draining_backlog(tmp_path, monkeypatch):
+    """进程已退出，最后的会话句柄要等第二次排空管道才能读到。"""
+    cfg = _cfg(session_id="selected")
+    cfg.workdir = str(tmp_path)
+    cfg.require_session_resume = True
+    release_reader = threading.Event()
+    original = adapters._await_pipe_readers
+    first_wait = True
+
+    def wait_for_cleanup(kind, text):
+        if kind == "text":
+            release_reader.wait(timeout=5)
+
+    def delayed_drain(readers, progress, **kwargs):
+        nonlocal first_wait
+        if first_wait:
+            first_wait = False
+            return False
+        release_reader.set()
+        return original(readers, progress, **kwargs)
+
+    monkeypatch.setattr(adapters, "_await_pipe_readers", delayed_drain)
+    cfg.emit = wait_for_cleanup
+    adapter = adapters.CliAdapter("cursor", [
+        sys.executable, "-c", """
+print('{"type":"text","text":"first"}')
+print('{"type":"result","sessionId":"other","result":"wrong"}')
+""", "{prompt}"])
+    result = adapter.run(cfg)
+    assert not result.success and "不同的原生会话" in result.summary
+
+
 def test_every_default_print_runtime_has_a_session_strategy():
     assert adapters._CLI_SESSION_ADAPTERS == set(adapters.DEFAULT_COMMANDS)
 

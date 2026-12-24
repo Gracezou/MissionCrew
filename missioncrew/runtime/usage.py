@@ -209,9 +209,9 @@ def parse_claude_usage(
             r"\b(login|authenticate|sign in)\b", text, re.IGNORECASE) else "unavailable"
         if status == "auth_required":
             message = "Claude Code 尚未登录"
-        elif re.search(r"^\s*Total cost:", text, re.MULTILINE):
+        elif re.search(r"^\s*(?:Total|Estimated) cost:", text, re.MULTILINE):
             # token 认证(CLAUDE_CODE_OAUTH_TOKEN)缺少账户资料权限,/usage 退化成
-            # 本次会话的花费统计
+            # 本次会话的花费统计;首行实测 2.1.316 为 Total cost、2.1.346 为 Estimated cost
             message = "当前认证方式下 /usage 不含账户限额，Claude 角色运行后从运行事件读取"
         else:
             message = "Claude Code 未返回可识别的 /usage 限额"
@@ -259,6 +259,29 @@ _CLAUDE_RATE_WINDOWS = (
 )
 
 
+def claude_rate_windows(info: dict) -> dict[str, dict[str, float]]:
+    """仅保留能识别的限额窗口和数值，避免将原始运行事件写入本地缓存。"""
+    unified = info.get("unifiedWindows")
+    if not isinstance(unified, dict):
+        return {}
+    windows = {}
+    for name, *_ in _CLAUDE_RATE_WINDOWS:
+        window = unified.get(name)
+        if not isinstance(window, dict):
+            continue
+        try:
+            ratio = float(window["utilization"])
+            resets_at = _timestamp(window.get("resetsAt"))
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            continue
+        if not math.isfinite(ratio) or ratio < 0:
+            continue
+        windows[name] = {"utilization": ratio}
+        if resets_at is not None and math.isfinite(resets_at):
+            windows[name]["resetsAt"] = resets_at
+    return windows
+
+
 def parse_claude_rate_limit(
         backend: Backend, info: dict, observed_at: float,
         now: float | None = None) -> RuntimeUsageSnapshot:
@@ -269,20 +292,14 @@ def parse_claude_rate_limit(
     ``resetsAt`` 是重置时刻(epoch 秒)。采样后窗口已重置的,旧比例作废、按 0 显示。
     """
     now = time.time() if now is None else now
-    unified = info.get("unifiedWindows")
-    unified = unified if isinstance(unified, dict) else {}
+    unified = claude_rate_windows(info)
     windows: list[RuntimeUsageWindow] = []
     for name, key, label, duration in _CLAUDE_RATE_WINDOWS:
         window = unified.get(name)
-        if not isinstance(window, dict):
+        if not window:
             continue
-        try:
-            used = _percent(float(window["utilization"]) * 100)
-        except (KeyError, TypeError, ValueError):
-            continue
-        if used is None:
-            continue
-        resets_at = _timestamp(window.get("resetsAt"))
+        used = _percent(window["utilization"] * 100)
+        resets_at = window.get("resetsAt")
         if resets_at is not None and resets_at <= now:
             used, resets_at = 0.0, None
         windows.append(RuntimeUsageWindow(

@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -23,6 +24,7 @@ args = sys.argv[1:]
 if args == ["models"]:
     print("Fetching available models...")
     print("gemini-test\tGemini Test")
+    print("gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)")
     print("custom/model\tCustom Model")
     print("gemini-test\tGemini Test")
     raise SystemExit(0)
@@ -46,6 +48,12 @@ if scenario == "missing":
     print("conversation not found", file=sys.stderr)
     raise SystemExit(1)
 if scenario == "truncated":
+    print("root agent idle; waiting for background tasks", file=sys.stderr, flush=True)
+    raise SystemExit(0)
+if scenario == "flood":
+    for i in range(100):
+        emit("step_update", {"step_index": 2, "step_type": "agent_response", "state": "ACTIVE", "text_delta": f"{i} "})
+    emit("result", {"conversation_id": sid, "status": "SUCCESS", "response": "flood complete"})
     raise SystemExit(0)
 print("startup diagnostic", flush=True)
 print("[]", flush=True)
@@ -101,8 +109,10 @@ def test_detection_models_and_provider_registration(runtime, monkeypatch):
     assert backend.adapter == "antigravity" and backend.binary_path == config.backend.binary_path
     manager = RuntimeManager()
     assert isinstance(manager.provider_for(backend), AntigravityRuntimeProvider)
-    assert manager.list_models(backend) == ["gemini-test", "custom/model"]
-    assert provider.effort_support(backend) == ["low", "medium", "high"]
+    models = ["gemini-test", "gemini-4-neon-xhigh", "custom/model"]
+    assert manager.list_models(backend) == models
+    assert manager.list_model_catalog(backend) == (models, {"gemini-4-neon-xhigh": ["xhigh"]})
+    assert provider.effort_support(backend) == ["low", "medium", "high", "xhigh", "max"]
     assert adapters.update_plan(backend) == ("self", ["agy", "update"])
     caps = provider.capabilities(backend)
     assert caps.session_reuse and caps.structured_events
@@ -134,7 +144,7 @@ def test_resume_context_events_and_cumulative_usage(runtime, tmp_path):
 
 
 @pytest.mark.parametrize("scenario,detail", [
-    ("error", "invalid model"), ("truncated", "missing result"),
+    ("error", "invalid model"), ("truncated", "未返回 result 事件"),
     ("denied", "被拒绝"), ("empty", "未产生"),
     ("timeout_result", "print timeout"),
 ])
@@ -143,6 +153,33 @@ def test_failures_never_publish_partial_success(runtime, scenario, detail):
     config.env["SCENARIO"] = scenario
     result = provider.start(config)
     assert not result.success and detail in result.summary and detail in result.output
+
+
+def test_slow_event_consumer_still_reads_final_result(runtime, monkeypatch):
+    """读线程消化积压的时间超过空闲窗口也要读到 EOF:result 在最后一行。"""
+    provider, config, _, events = runtime
+    config.env["SCENARIO"] = "flood"
+    original = adapters._await_pipe_readers
+
+    def slow_emit(kind, text):
+        if kind == "text":
+            time.sleep(0.005)
+        events.append((kind, text))
+
+    monkeypatch.setattr(adapters, "_await_pipe_readers",
+                        lambda readers, progress, **kw: original(readers, progress, idle=0.2, **kw))
+    config.emit = slow_emit
+    result = provider.start(config)
+    assert result.success and result.output == "flood complete"
+    assert [text for kind, text in events if kind == "text"] == [f"{i} " for i in range(100)]
+
+
+def test_missing_result_names_the_signal_not_the_stderr_notice(runtime):
+    provider, config, _, _ = runtime
+    config.env["SCENARIO"] = "truncated"
+    summary = provider.start(config).summary
+    assert summary.startswith("Antigravity 未返回 result 事件(exit=0)")
+    assert "root agent idle" in summary
 
 
 def test_resumed_turn_ignores_stale_conversation_error(runtime):
@@ -191,6 +228,26 @@ def test_command_defaults_and_optional_parameters(runtime):
     assert "--sandbox" in command
     config.runtime_policy.permissions.filesystem = "full-access"
     assert "--sandbox=false" in provider._command(config, "hello")
+
+
+@pytest.mark.parametrize("level", ["low", "medium", "high", "xhigh", "max"])
+def test_command_omits_effort_when_model_embeds_effort_suffix(runtime, level):
+    provider, config, _, _ = runtime
+    config.backend.model = f"gemini-4-neon-{level}"
+    config.effort = "high"
+    command = provider._command(config, "hello")
+    assert command[command.index("--model") + 1] == config.backend.model
+    assert "--effort" not in command
+
+
+@pytest.mark.parametrize("model", ["gemini-pro-orchestrator-neon", "gemini-high-preview", ""])
+def test_command_keeps_effort_without_model_suffix(runtime, model):
+    provider, config, _, _ = runtime
+    config.backend.model = model
+    config.effort = "xhigh"
+    command = provider._command(config, "hello")
+    assert ("--model" in command) == bool(model)
+    assert command[command.index("--effort") + 1] == "xhigh"
 
 
 def test_stop_preserves_conversation_saved_before_completion(runtime, tmp_path):
